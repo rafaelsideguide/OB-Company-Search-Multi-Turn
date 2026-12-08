@@ -6,8 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from harness.agent import AgentConfig, AgentResult, model_cost_from_responses, run_agent
+from harness.agent import AgentConfig, AgentResult, model_cost_from_responses, result_manifest, run_agent
 from harness.dataset import SCHEMA_VERSION, content_sha256, entity_key
+from harness.firecrawl_mcp import McpCall
 from harness.runner import RunnerConfig, execute, runner_plan
 from harness.tool_api import VendorCall
 
@@ -237,6 +238,86 @@ class ObjectiveSearchTest(unittest.TestCase):
                 else:
                     self.assertEqual(result.objective_fallbacks, [])
                     self.assertNotIn("objective_fallbacks", result.raw_model_payload())
+
+
+class FakeMcp:
+    """Stands in for the connected Firecrawl MCP client: lists tools and answers calls offline."""
+
+    NAMES = ("firecrawl_search", "firecrawl_scrape", "alexandria_library_search", "alexandria_library_read")
+    REPLIES = {
+        "firecrawl_search": json.dumps({"data": {"web": [{"url": "https://a.test/page", "title": "A"}]}}),
+        "firecrawl_scrape": json.dumps({"markdown": "page text", "metadata": {"title": "A"}}),
+        "alexandria_library_search": "companies\npeople",
+        "alexandria_library_read": json.dumps({"data": {"alexandria": [{"provider": "p", "records": []}]}}),
+    }
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def tool_specs(self, *, allow_fetch: bool = True) -> list[dict]:
+        return [{"type": "function", "name": name, "description": name, "parameters": {"type": "object"}, "strict": False}
+                for name in self.NAMES if allow_fetch or name != "firecrawl_scrape"]
+
+    def call(self, name: str, arguments: dict) -> McpCall:
+        self.calls.append((name, arguments))
+        return McpCall(name, arguments, self.REPLIES[name], False, 200, 7)
+
+
+def _mcp_call(name: str, call_id: str, **arguments: object) -> dict:
+    return {"type": "function_call", "name": name, "call_id": call_id, "arguments": json.dumps(arguments)}
+
+
+class McpAgentTest(unittest.TestCase):
+    def test_mcp_setup_hands_the_agent_the_server_tools_and_charges_them_as_searches_and_fetches(self) -> None:
+        fake = FakeMcp()
+        client = FakeClient([
+            FakeResponse({}, [_mcp_call("alexandria_library_search", "c1", command="ls /library", objective="o"),
+                              _mcp_call("alexandria_library_search", "c2", command="ls /library/companies", objective="o"),
+                              _mcp_call("firecrawl_scrape", "f0", url="https://a.test/page", objective="o"),
+                              _mcp_call("firecrawl_search", "s1", query="x", objective="o"),
+                              _mcp_call("alexandria_library_read", "s2", calls=[], objective="o"),
+                              _mcp_call("firecrawl_search", "s3", query="y", objective="o")]),
+            FakeResponse({}, [_mcp_call("firecrawl_scrape", "f1", url="https://a.test/page#top", objective="o"),
+                              _mcp_call("firecrawl_scrape", "f2", url="https://b.test/other", objective="o")]),
+            FakeResponse({"companies": []}),
+        ])
+        with patch("harness.adapters.firecrawl._client", return_value=fake):
+            result = run_agent("Find companies", vendor_key="firecrawl_mcp", client=client,
+                               config=AgentConfig(max_searches=1, max_searches_per_turn=2))
+        self.assertEqual(result.status, "ok", result.error)
+        self.assertEqual([tool["name"] for tool in client.responses.requests[0]["tools"]], list(FakeMcp.NAMES))
+        self.assertEqual([name for name, _ in fake.calls],
+                         ["alexandria_library_search", "firecrawl_search", "firecrawl_scrape"])
+        outputs = [json.loads(item["output"]) for item in client.responses.requests[2]["input"]
+                   if isinstance(item, dict) and item.get("type") == "function_call_output"]
+        self.assertEqual([(o["tool"], o.get("error")) for o in outputs], [
+            ("alexandria_library_search", None),
+            ("alexandria_library_search", "catalogue budget exhausted; answer now"),
+            ("firecrawl_scrape", "URL must exactly match one from an earlier tool result"),
+            ("firecrawl_search", None),
+            ("alexandria_library_read", "search budget exhausted; answer now"),
+            ("firecrawl_search", "search budget exhausted; answer now"),
+            ("firecrawl_scrape", None),
+            ("firecrawl_scrape", "URL must exactly match one from an earlier tool result"),
+        ])
+        self.assertEqual(outputs[6]["result"], "page text")
+        search, = result.searches
+        self.assertEqual((search.query, search.call.cost_usd, search.call.raw_request["tool"]),
+                         (json.dumps({"query": "x", "objective": "o"}), 0.0076, "firecrawl_search"))
+        self.assertEqual([(c.call.cost_usd, c.call.status) for c in result.catalogue_calls], [(0.0, "ok")])
+        fetch, = result.fetches
+        self.assertEqual((fetch.url, fetch.call.cost_usd, fetch.call.page["text"]), ("https://a.test/page", 0.0038, "page text"))
+        self.assertEqual(len(result_manifest(result)["catalogue_calls"]), 1)
+
+    def test_search_only_mcp_run_lists_no_scrape_tool(self) -> None:
+        fake = FakeMcp()
+        client = FakeClient([FakeResponse({}, [_mcp_call("firecrawl_search", "s1", query="x", objective="o")]),
+                             FakeResponse({"companies": []})])
+        with patch("harness.adapters.firecrawl._client", return_value=fake):
+            result = run_agent("Find companies", vendor_key="firecrawl_mcp", client=client,
+                               config=AgentConfig(max_fetches=0, max_fetches_per_turn=None))
+        self.assertEqual(result.status, "ok", result.error)
+        self.assertNotIn("firecrawl_scrape", [tool["name"] for tool in client.responses.requests[0]["tools"]])
 
 
 class SearchThenAnswerClient:

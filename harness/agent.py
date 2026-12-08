@@ -10,7 +10,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urldefrag
 
-from .search_tools import VENDORS, fetch, objective_search, search
+from .firecrawl_mcp import FETCH_TOOLS, FREE_TOOLS, urls_in
+from .search_tools import VENDORS, call_tool, fetch, mcp_tools, objective_search, search
 from .tool_api import ModelCallError, StopTool, VendorAccountError, VendorCall, connect_ms
 
 
@@ -26,6 +27,8 @@ MODEL_LIST_PRICES: dict[str, tuple[float, float, float, float]] = {
 PROTOCOL_VERSION = "company-research-agent-v2"
 OUTPUT_SCHEMA_VERSION = "company-set-v1"
 PARSER_VERSION = "structured-company-set-v1"
+# What the model sees of a search-like MCP reply: the hit snippet cap (4000 chars) times the default 10 results.
+MCP_SEARCH_REPLY_CHARS = 40_000
 
 SYSTEM_PROMPT = """You are a company research agent. Identify companies that satisfy ALL
 constraints in the user's question. Use the supplied vendor web_search tool to
@@ -218,6 +221,8 @@ class AgentResult:
     latency_ms: int
     searches: list[SearchTrace] = field(default_factory=list)
     fetches: list[FetchTrace] = field(default_factory=list)
+    # Free MCP catalogue browsing (alexandria_library_search): recorded, never charged, capped at max_searches.
+    catalogue_calls: list[SearchTrace] = field(default_factory=list)
     model_responses: list[dict[str, Any]] = field(default_factory=list)
     model_turn_ms: list[int] = field(default_factory=list)
     input_tokens: int = 0
@@ -388,6 +393,14 @@ def _flag_objective_fallback(result: AgentResult, tool: str, turn_index: int, ca
     )
 
 
+def _mcp_budget_error(kind: str, used: int, cap: int, used_this_turn: int, cap_per_turn: int | None) -> str | None:
+    if used >= cap:
+        return f"{kind} budget exhausted; answer now"
+    if cap_per_turn is not None and used_this_turn >= cap_per_turn:
+        return f"per-turn {kind} budget exhausted"
+    return None
+
+
 def run_agent(
     question: str,
     *,
@@ -402,7 +415,10 @@ def run_agent(
     uses_objective = objective_search(vendor_key)
     search_tool = OBJECTIVE_SEARCH_TOOL if uses_objective else WEB_SEARCH_TOOL
     fetch_tool = OBJECTIVE_FETCH_TOOL if uses_objective else WEB_FETCH_TOOL
-    tools = [*([search_tool] if spec.web_search else []), *([fetch_tool] if allow_fetch else [])]
+    # An MCP setup hands the model the server's own tools in place of web_search/web_fetch.
+    mcp = mcp_tools(vendor_key, allow_fetch)
+    mcp_names = {tool["name"] for tool in mcp or []}
+    tools = mcp if mcp is not None else [*([search_tool] if spec.web_search else []), *([fetch_tool] if allow_fetch else [])]
     conversation: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT if spec.web_search else NO_SEARCH_PROMPT},
         {"role": "user", "content": question},
@@ -471,7 +487,41 @@ def run_agent(
                 name = _call_value(call, "name")
                 call_id = _call_value(call, "call_id") or _call_value(call, "id")
                 arguments = _arguments(call)
-                if name == "web_search":
+                if name in mcp_names:
+                    # Data calls are charged as searches, a scrape as a fetch, catalogue browsing is free but capped.
+                    if name in FETCH_TOOLS:
+                        url = urldefrag(str(arguments.get("url") or ""))[0]
+                        error = _mcp_budget_error("fetch", len(result.fetches), config.max_fetches,
+                                                  fetches_this_turn, config.max_fetches_per_turn)
+                        if not error and url not in allowed_fetch_urls:
+                            error = "URL must exactly match one from an earlier tool result"
+                    elif name in FREE_TOOLS:
+                        error = _mcp_budget_error("catalogue", len(result.catalogue_calls), config.max_searches, 0, None)
+                    else:
+                        error = _mcp_budget_error("search", len(result.searches), config.max_searches,
+                                                  searches_this_turn, config.max_searches_per_turn)
+                    if error:
+                        conversation.append(_tool_output(call, {"tool": name, "error": error}))
+                        continue
+                    vendor_call = call_tool(vendor_key, name, arguments)
+                    if name in FETCH_TOOLS:
+                        fetches_this_turn += 1
+                        result.fetches.append(FetchTrace(turn_index, len(result.fetches) + 1, call_id, url, vendor_call))
+                        text = (vendor_call.page or {}).get("text", "")
+                    else:
+                        records = result.catalogue_calls if name in FREE_TOOLS else result.searches
+                        if name not in FREE_TOOLS:
+                            searches_this_turn += 1
+                        records.append(SearchTrace(turn_index, len(records) + 1, call_id, json.dumps(arguments), vendor_call))
+                        text = str(vendor_call.raw_response or "")
+                        allowed_fetch_urls.update(urls_in(text))
+                        text = text[:MCP_SEARCH_REPLY_CHARS]
+                    if vendor_call.account_error():
+                        raise VendorAccountError(f"{vendor_key} {name}: {vendor_call.error}")
+                    conversation.append(_tool_output(
+                        call, {"tool": name, "result": text} if vendor_call.status == "ok" else {"tool": name, "error": vendor_call.error}
+                    ))
+                elif name == "web_search":
                     query = str(arguments.get("search_query") or arguments.get("query") or "").strip()
                     objective = str(arguments.get("objective") or "").strip() if uses_objective else ""
                     if not query:
@@ -579,6 +629,9 @@ def result_manifest(result: AgentResult) -> dict[str, Any]:
         ],
         "fetches": [
             {**asdict(trace), "call": asdict(trace.call)} for trace in result.fetches
+        ],
+        "catalogue_calls": [
+            {**asdict(trace), "call": asdict(trace.call)} for trace in result.catalogue_calls
         ],
         "raw_model_response": result.raw_model_payload(),
         "model_cost_usd": result.model_cost_usd,
