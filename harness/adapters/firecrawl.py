@@ -42,6 +42,10 @@ def mcp_tools(spec: VendorSpec, allow_fetch: bool) -> list[dict[str, Any]]:
     return _client(spec).tool_specs(allow_fetch=allow_fetch)
 
 
+def mcp_instructions(spec: VendorSpec) -> str:
+    return _client(spec).system_instructions()
+
+
 def _mcp_call(spec: VendorSpec, name: str, arguments: dict[str, Any]) -> VendorCall:
     """One MCP tool call as a vendor call; the reply text is the raw response."""
     reply: McpCall = _client(spec).call(name, arguments)

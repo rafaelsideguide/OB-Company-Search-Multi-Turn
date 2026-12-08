@@ -146,6 +146,12 @@ def mcp_tools(vendor_key: str, allow_fetch: bool) -> list[dict[str, Any]] | None
     return _ADAPTER_BY_SETUP[vendor_key].mcp_tools(spec, allow_fetch)
 
 
+def mcp_instructions(vendor_key: str) -> str:
+    """The MCP server's own instructions for the model; empty for every other setup."""
+    spec = VENDORS[vendor_key]
+    return _ADAPTER_BY_SETUP[vendor_key].mcp_instructions(spec) if spec.request_config.get("mcp") else ""
+
+
 def call_tool(vendor_key: str, name: str, arguments: dict[str, Any], *, max_chars: int = 12_000) -> VendorCall:
     spec = VENDORS[vendor_key]
     if not spec.request_config.get("mcp"):

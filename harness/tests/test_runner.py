@@ -254,6 +254,9 @@ class FakeMcp:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
 
+    def system_instructions(self) -> str:
+        return "Find a task's data source first."
+
     def tool_specs(self, *, allow_fetch: bool = True) -> list[dict]:
         return [{"type": "function", "name": name, "description": name, "parameters": {"type": "object"}, "strict": False}
                 for name in self.NAMES if allow_fetch or name != "firecrawl_scrape"]

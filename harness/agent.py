@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urldefrag
 
 from .firecrawl_mcp import FETCH_TOOLS, FREE_TOOLS, urls_in
-from .search_tools import VENDORS, call_tool, fetch, mcp_tools, objective_search, search
+from .search_tools import VENDORS, call_tool, fetch, mcp_instructions, mcp_tools, objective_search, search
 from .tool_api import ModelCallError, StopTool, VendorAccountError, VendorCall, connect_ms
 
 
@@ -421,6 +421,8 @@ def run_agent(
     tools = mcp if mcp is not None else [*([search_tool] if spec.web_search else []), *([fetch_tool] if allow_fetch else [])]
     conversation: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT if spec.web_search else NO_SEARCH_PROMPT},
+        # An MCP setup also gets the server's own instructions, after the harness prompt, as an MCP client adds them.
+        *([{"role": "system", "content": mcp_instructions(vendor_key)}] if mcp and mcp_instructions(vendor_key) else []),
         {"role": "user", "content": question},
     ]
     allowed_fetch_urls: set[str] = set()
