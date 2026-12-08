@@ -20,6 +20,8 @@ Each question asks a multi-turn research agent to discover and verify a set of c
 
 `brave`, `context`, `exa`, `firecrawl`, `keenable`, `linkup`, `nimble`, `parallel`, `perplexity`, `seltz`, `serp`, `tavily`, `tinyfish`, `you`
 
+Firecrawl has a second setup, `firecrawl_mcp`, where the same agent gets Firecrawl's hosted MCP tools (web search, page scrape, Alexandria library search and read) and picks which to call; see [`tools/README.md`](tools/README.md).
+
 ## Dataset
 
 No question files are committed to this repository.

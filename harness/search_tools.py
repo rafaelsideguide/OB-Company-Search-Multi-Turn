@@ -138,6 +138,27 @@ def search(vendor_key: str, query: str, *, max_results: int = 10, objective: str
     return call
 
 
+def mcp_tools(vendor_key: str, allow_fetch: bool) -> list[dict[str, Any]] | None:
+    """The function tools an MCP setup hands the agent in place of web_search/web_fetch; None for every other setup."""
+    spec = VENDORS[vendor_key]
+    if not spec.request_config.get("mcp"):
+        return None
+    return _ADAPTER_BY_SETUP[vendor_key].mcp_tools(spec, allow_fetch)
+
+
+def mcp_instructions(vendor_key: str) -> str:
+    """The MCP server's own instructions for the model; empty for every other setup."""
+    spec = VENDORS[vendor_key]
+    return _ADAPTER_BY_SETUP[vendor_key].mcp_instructions(spec) if spec.request_config.get("mcp") else ""
+
+
+def call_tool(vendor_key: str, name: str, arguments: dict[str, Any], *, max_chars: int = 12_000) -> VendorCall:
+    spec = VENDORS[vendor_key]
+    if not spec.request_config.get("mcp"):
+        raise RuntimeError(f"{vendor_key} has no MCP tools")
+    return _ADAPTER_BY_SETUP[vendor_key].call_tool(spec, name, arguments, max_chars)
+
+
 def _assert_public_url(url: str) -> None:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:

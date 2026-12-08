@@ -102,7 +102,8 @@ class SearchToolsTest(unittest.TestCase):
         self.assertEqual(
             set(VENDORS),
             {
-                "no_search", "context", "nimble_lite", "nimble_standard", "brave", "exa_deep", "exa_instant", "firecrawl", "linkup_fast",
+                "no_search", "context", "nimble_lite", "nimble_standard", "brave", "exa_deep", "exa_instant", "firecrawl",
+                "firecrawl_mcp", "linkup_fast",
                 "linkup_standard", "parallel_advanced", "parallel_basic",
                 "parallel_fast", "parallel_turbo", "seltz_companies", "serp",
                 "tavily_advanced", "tavily_basic", "you_highlights", "you_highlights_core", "tinyfish", "perplexity",
@@ -111,7 +112,7 @@ class SearchToolsTest(unittest.TestCase):
         )
         capabilities = {row["vendor"]: row for row in capability_inventory()}
         for key in (
-            "context", "exa_deep", "exa_instant", "firecrawl", "linkup_fast",
+            "context", "exa_deep", "exa_instant", "firecrawl", "firecrawl_mcp", "linkup_fast",
             "linkup_standard", "parallel_advanced", "parallel_basic",
             "parallel_fast", "parallel_turbo", "tavily_advanced", "tavily_basic", "you_highlights", "you_highlights_core", "tinyfish",
             "perplexity",
@@ -150,6 +151,7 @@ class SearchToolsTest(unittest.TestCase):
         fixtures["nimble_lite"] = {"results": [{"url": "https://a.test", "title": "A", "description": "one"}]}
         fixtures["nimble_standard"] = fixtures["nimble_lite"]
         fixtures["keenable_realtime"] = fixtures["keenable_pro"]
+        fixtures["firecrawl_mcp"] = fixtures["firecrawl"]  # the MCP firecrawl_search reply has the same data.web rows
         self.assertEqual(set(fixtures), {key for key, spec in VENDORS.items() if spec.web_search})
         for vendor, payload in fixtures.items():
             with self.subTest(vendor=vendor):

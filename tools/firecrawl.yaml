@@ -15,3 +15,26 @@ setups:
     pricing:
       search_usd: 0.0076
       fetch_usd: 0.0038
+  firecrawl_mcp:
+    provider_slug: firecrawl-mcp
+    provider_name: Firecrawl MCP
+    config_slug: firecrawl-mcp
+    endpoint: MCP https://mcp.firecrawl.dev/v2/mcp
+    env_keys: [FIRECRAWL_API_KEY]
+    native_fetch: true
+    fetch_endpoint: MCP firecrawl_scrape
+    fetch_kind: firecrawl_scrape
+    # mcp: the agent gets these hosted MCP tools in place of web_search/web_fetch (harness/firecrawl_mcp.py).
+    request_config:
+      mcp: true
+      tools: [firecrawl_search, firecrawl_scrape, alexandria_library_search, alexandria_library_read]
+    pricing:
+      search_usd: 0.0076
+      fetch_usd: 0.0038
+    note: >-
+      The agent gets Firecrawl's hosted MCP tools (web search, page scrape, Alexandria library search and read)
+      and chooses which to call; Alexandria returns typed, sourced provider records instead of raw page text.
+      The harness charges each data call (firecrawl_search, alexandria_library_read) as one search against the
+      search budget and each firecrawl_scrape as one fetch against the fetch budget, priced at the rates above;
+      alexandria_library_search only browses the catalogue, is free, and is capped at the search budget per run.
+      Alexandria reads are billed per provider (1 to 15 credits) and are not priced per call by the harness yet.
