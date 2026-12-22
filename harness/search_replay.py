@@ -17,8 +17,10 @@ from typing import Any, Iterable
 
 from dotenv import load_dotenv
 
+from .firecrawl_mcp import FirecrawlMcp, extract_mcp_credits, sanitize_call_arguments
 from .latency import median, percentile
 from .search_tools import VENDORS, search, validate_vendor_keys
+from .tool_api import VendorCall, tool_config
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_MIN_AGE = timedelta(hours=48)
@@ -117,20 +119,83 @@ def _done(calls_path: Path) -> set[tuple[str, int, str]]:
     }
 
 
-def replay(setups: dict[str, list[dict[str, Any]]], out: Path) -> None:
+def _replay_mcp(mcp_client: Any, vendor: str, record: dict[str, Any]) -> VendorCall:
+    """Replay a stored MCP tool call through FirecrawlMcp instead of REST search()."""
+    spec = VENDORS[vendor]
+    credit_usd = float(tool_config("firecrawl")["usd_per_credit"])
+    stored = record.get("stored_request")
+    if isinstance(stored, dict) and isinstance(stored.get("tool"), str) and isinstance(stored.get("arguments"), dict):
+        tool_name = stored["tool"]
+        raw_args = stored["arguments"]
+    else:
+        tool_name = "firecrawl_search"
+        raw_args = {"query": record["query"]}
+    clean_args = sanitize_call_arguments(
+        tool_name,
+        raw_args,
+        allow_fetch=not spec.search_only,
+        max_results=record["max_results"],
+    )
+    mcp_call = mcp_client.call(tool_name, clean_args)
+    is_free = mcp_client.is_free(tool_name)
+    if mcp_call.is_error or is_free:
+        credits: float | None = 0.0
+    else:
+        credits = extract_mcp_credits(mcp_call.text, tool_name, raw=mcp_call.raw, arguments=clean_args)
+    cost_usd = None if credits is None else round(credits * credit_usd, 6)
+    attempts = getattr(mcp_call, "attempts", None) or [
+        {"attempt": 1, "status_code": mcp_call.http_status, "latency_ms": mcp_call.elapsed_ms}
+    ]
+    return VendorCall(
+        status="error" if mcp_call.is_error else "ok",
+        latency_ms=mcp_call.elapsed_ms,
+        raw_request={"tool": tool_name, "arguments": clean_args},
+        raw_response=mcp_call.raw if mcp_call.raw is not None else mcp_call.text,
+        error=mcp_call.error,
+        attempts=attempts,
+        cost_usd=cost_usd,
+    )
+
+
+def replay(
+    setups: dict[str, list[dict[str, Any]]],
+    out: Path,
+    *,
+    mcp_clients: dict[str, Any] | None = None,
+) -> None:
     out.mkdir(parents=True, exist_ok=True)
     calls_path = out / "calls.jsonl"
     done = _done(calls_path)
+    mcp_by_vendor: dict[str, Any] = dict(mcp_clients or {})
     for vendor, rows in sorted(setups.items()):
-        search(vendor, WARM_UP_QUERY, max_results=rows[0]["max_results"], objective=WARM_UP_QUERY)
+        spec = VENDORS[vendor]
+        if spec.mcp_search:
+            client = mcp_by_vendor.get(vendor)
+            if client is None:
+                client = FirecrawlMcp.from_env(tools=spec.request_config.get("tools"))
+                mcp_by_vendor[vendor] = client
+            client.connect()
+            if "firecrawl_search" in getattr(client, "tools", ("firecrawl_search",)):
+                warm_args = sanitize_call_arguments(
+                    "firecrawl_search",
+                    {"query": WARM_UP_QUERY},
+                    allow_fetch=not spec.search_only,
+                    max_results=rows[0]["max_results"],
+                )
+                client.call("firecrawl_search", warm_args)
+        else:
+            search(vendor, WARM_UP_QUERY, max_results=rows[0]["max_results"], objective=WARM_UP_QUERY)
     with calls_path.open("a") as handle:
         for vendor, index in schedule(setups):
             record = setups[vendor][index]
             if (vendor, index, record["source"]) in done:
                 continue
-            call = search(
-                vendor, record["query"], max_results=record["max_results"], objective=record["objective"]
-            )
+            if VENDORS[vendor].mcp_search:
+                call = _replay_mcp(mcp_by_vendor[vendor], vendor, record)
+            else:
+                call = search(
+                    vendor, record["query"], max_results=record["max_results"], objective=record["objective"]
+                )
             handle.write(json.dumps({
                 "vendor": vendor,
                 "index": index,

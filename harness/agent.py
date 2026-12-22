@@ -10,7 +10,13 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urldefrag
 
-from .firecrawl_mcp import FirecrawlMcp
+from .firecrawl_mcp import (
+    FirecrawlMcp,
+    McpConnectionError,
+    _extract_credits_from_obj,
+    extract_mcp_credits as _mcp_credits,
+    sanitize_call_arguments,
+)
 from .search_tools import VENDORS, fetch, objective_search, search
 from .tool_api import ModelCallError, StopTool, VendorAccountError, VendorCall, connect_ms, hit, tool_config
 
@@ -705,72 +711,6 @@ _MCP_ACCOUNT_PHRASES = (
     "payment required",
     "unauthorized",
 )
-_MCP_FALLBACK_CREDITS = {
-    "firecrawl_search": 2.0,
-    "firecrawl_scrape": 1.0,
-    "people_company_search": 0.0,
-    "people_company_enrich": 0.0,
-    "alexandria_library_search": 0.0,
-    "alexandria_library_read": 0.0,
-}
-_MCP_CREDIT_KEYS = ("creditsCost", "creditsUsed", "credits_used", "credits")
-
-
-def _extract_credits_from_obj(parsed: Any) -> float | None:
-    if not isinstance(parsed, dict):
-        return None
-    for container in (parsed, parsed.get("data") if isinstance(parsed.get("data"), dict) else None):
-        if not isinstance(container, dict):
-            continue
-        for key in _MCP_CREDIT_KEYS:
-            val = container.get(key)
-            if not isinstance(val, bool) and isinstance(val, (int, float)) and val >= 0:
-                return float(val)
-    data = parsed.get("data")
-    if isinstance(data, dict) and isinstance(data.get("alexandria"), list):
-        total = 0.0
-        found = False
-        for item in data["alexandria"]:
-            if not isinstance(item, dict):
-                continue
-            for key in _MCP_CREDIT_KEYS:
-                val = item.get(key)
-                if not isinstance(val, bool) and isinstance(val, (int, float)) and val >= 0:
-                    total += float(val)
-                    found = True
-                    break
-        if found:
-            return total
-    providers = parsed.get("providers")
-    if isinstance(providers, list):
-        total = 0.0
-        found = False
-        for item in providers:
-            if not isinstance(item, dict):
-                continue
-            val = item.get("credits")
-            if not isinstance(val, bool) and isinstance(val, (int, float)) and val >= 0:
-                total += float(val)
-                found = True
-        if found:
-            return total
-    return None
-
-
-def _mcp_credits(text: str, tool_name: str, raw: Any = None) -> float:
-    """Read exact Firecrawl credits reported in an MCP tool reply, falling back to list defaults."""
-    candidates: list[Any] = []
-    try:
-        candidates.append(json.loads(text))
-    except (TypeError, json.JSONDecodeError):
-        pass
-    if isinstance(raw, dict) and isinstance(raw.get("structuredContent"), dict):
-        candidates.append(raw["structuredContent"])
-    for parsed in candidates:
-        found = _extract_credits_from_obj(parsed)
-        if found is not None:
-            return found
-    return _MCP_FALLBACK_CREDITS.get(tool_name, 0.0)
 
 
 def _run_mcp(
@@ -785,8 +725,8 @@ def _run_mcp(
     hosted MCP tools (`firecrawl_search`, `people_company_search`, `people_company_enrich`,
     `alexandria_library_search`, `alexandria_library_read`). Free catalogue lookups (`alexandria_library_search`)
     do not consume the paid search budget; paid data calls count against `config.max_searches` and
-    `config.max_searches_per_turn`. Each call is priced from exact credits reported at the Standard annual credit
-    rate (`tools/firecrawl.yaml`)."""
+    `config.max_searches_per_turn` (batched `alexandria_library_read` calls charge `len(calls)`). Each call is
+    priced from exact credits reported at the Standard annual credit rate (`tools/firecrawl.yaml`)."""
     spec = VENDORS[vendor_key]
     allow_fetch = spec.native_fetch and config.max_fetches > 0
     credit_usd = float(tool_config("firecrawl")["usd_per_credit"])
@@ -795,19 +735,33 @@ def _run_mcp(
     started = time.perf_counter()
     try:
         mcp_client = mcp or FirecrawlMcp.from_env(tools=spec.request_config.get("tools"))
-        mcp_client.connect()
-        tools = mcp_client.tool_specs(allow_fetch=allow_fetch)
+        try:
+            mcp_client.connect()
+        except McpConnectionError as exc:
+            err_lower = str(exc).lower()
+            if exc.http_status in _MCP_ACCOUNT_STATUSES or any(p in err_lower for p in _MCP_ACCOUNT_PHRASES):
+                raise VendorAccountError(f"{vendor_key} connect (HTTP {exc.http_status}): {exc}") from exc
+            raise
+        if isinstance(mcp_client, FirecrawlMcp):
+            tools = mcp_client.tool_specs(allow_fetch=allow_fetch, max_results=config.max_results)
+        else:
+            tools = mcp_client.tool_specs(allow_fetch=allow_fetch)
         instructions = mcp_client.system_instructions(allow_fetch=allow_fetch)
         free_names = [t["name"] for t in tools if mcp_client.is_free(t["name"])]
         paid_names = [t["name"] for t in tools if not mcp_client.is_free(t["name"])]
+        batch_note = (
+            " Batched alexandria_library_read calls count as one search per entry in calls."
+            if "alexandria_library_read" in paid_names
+            else ""
+        )
         if free_names and paid_names:
             mcp_budget_note = (
                 f" Catalogue lookups ({', '.join(free_names)}) are free, do not consume the search budget, "
                 f"and can run in the same turn alongside paid calls; "
-                f"data calls ({', '.join(paid_names)}) each count as one search."
+                f"data calls ({', '.join(paid_names)}) each count as one search.{batch_note}"
             )
         elif paid_names:
-            mcp_budget_note = f" Data calls ({', '.join(paid_names)}) each count as one search."
+            mcp_budget_note = f" Data calls ({', '.join(paid_names)}) each count as one search.{batch_note}"
         else:
             mcp_budget_note = ""
         conversation: list[dict[str, Any]] = [
@@ -877,11 +831,18 @@ def _run_mcp(
 
             for item in getattr(response, "output", None) or []:
                 conversation.append(_item_as_input(item))
+            is_fetch_fn = getattr(mcp_client, "is_fetch", lambda tool_name: tool_name == "firecrawl_scrape")
             for call in calls:
                 name = _call_value(call, "name")
                 call_id = _call_value(call, "call_id") or _call_value(call, "id")
                 arguments = _arguments(call)
+                if is_fetch_fn(name) and not allow_fetch:
+                    conversation.append(_tool_output(call, {
+                        "error": "not run: page fetching is disabled in search-only mode",
+                    }))
+                    continue
                 is_free = mcp_client.is_free(name)
+                n_ops = 1
                 if is_free:
                     if free_lookups >= config.max_searches:
                         conversation.append(_tool_output(call, {
@@ -889,24 +850,48 @@ def _run_mcp(
                         }))
                         continue
                 else:
-                    if paid_searches >= config.max_searches:
+                    raw_calls = arguments.get("calls") if name == "alexandria_library_read" else None
+                    n_ops = len(raw_calls) if isinstance(raw_calls, list) and len(raw_calls) > 0 else 1
+                    remaining = config.max_searches - paid_searches
+                    if remaining <= 0:
                         conversation.append(_tool_output(call, {
                             "error": f"not run: all {config.max_searches} searches are used",
                         }))
                         continue
-                    if config.max_searches_per_turn is not None and paid_this_turn >= config.max_searches_per_turn:
+                    if n_ops > remaining:
+                        conversation.append(_tool_output(call, {
+                            "error": (
+                                f"not run: {name} requested {n_ops} calls but only {remaining} search(es) "
+                                f"remain in budget; reduce calls to at most {remaining}"
+                            ),
+                            "searches_left": remaining,
+                        }))
+                        continue
+                    if config.max_searches_per_turn is not None and paid_this_turn + n_ops > config.max_searches_per_turn:
                         tool_turns_left = config.max_turns - turn_index - 1
                         later = ("make this call again in a later turn" if tool_turns_left
                                  else "no later turn can call tools; answer next turn")
+                        turn_remaining = config.max_searches_per_turn - paid_this_turn
+                        if paid_this_turn == 0 and n_ops > config.max_searches_per_turn:
+                            err_msg = (
+                                f"not run: {name} requested {n_ops} calls but at most {config.max_searches_per_turn} "
+                                f"searches run in one turn; reduce calls to at most {config.max_searches_per_turn}"
+                            )
+                        else:
+                            err_msg = f"not run: at most {config.max_searches_per_turn} searches run in one turn; {later}"
                         conversation.append(_tool_output(call, {
-                            "error": f"not run: at most {config.max_searches_per_turn} searches run in one turn; {later}",
-                            "searches_left": config.max_searches - paid_searches,
+                            "error": err_msg,
+                            "searches_left": remaining,
+                            "searches_left_this_turn": max(0, turn_remaining),
                             "turns_left_for_tools": tool_turns_left,
                         }))
                         continue
-                    paid_this_turn += 1
+                    paid_this_turn += n_ops
 
-                mcp_call = mcp_client.call(name, arguments)
+                clean_args = sanitize_call_arguments(
+                    name, arguments, allow_fetch=allow_fetch, max_results=config.max_results
+                )
+                mcp_call = mcp_client.call(name, clean_args)
                 err_lower = (mcp_call.error or "").lower()
                 if mcp_call.error and (
                     mcp_call.http_status in _MCP_ACCOUNT_STATUSES
@@ -914,24 +899,39 @@ def _run_mcp(
                 ):
                     raise VendorAccountError(f"{vendor_key} {name} (HTTP {mcp_call.http_status}): {mcp_call.error}")
 
-                credits = 0.0 if (mcp_call.is_error or is_free) else _mcp_credits(mcp_call.text, name, raw=mcp_call.raw)
-                cost_usd = round(credits * credit_usd, 6)
+                if mcp_call.is_error or is_free:
+                    credits: float | None = 0.0
+                else:
+                    credits = _mcp_credits(mcp_call.text, name, raw=mcp_call.raw, arguments=clean_args)
+                if credits is None:
+                    cost_usd: float | None = None
+                    note = (
+                        f"missing credits on paid MCP tool {name} (call #{len(result.searches) + 1}); "
+                        f"cost_usd left unknown"
+                    )
+                    result.notes.append(note)
+                    print(f"[mcp-billing] {vendor_key}: {note}", file=sys.stderr)
+                else:
+                    cost_usd = round(credits * credit_usd, 6)
+                attempts = getattr(mcp_call, "attempts", None) or [
+                    {"attempt": 1, "status_code": mcp_call.http_status, "latency_ms": mcp_call.elapsed_ms}
+                ]
                 vendor_call = VendorCall(
                     status="error" if mcp_call.is_error else "ok",
                     latency_ms=mcp_call.elapsed_ms,
-                    raw_request={"tool": name, "arguments": arguments},
+                    raw_request={"tool": name, "arguments": clean_args},
                     raw_response=mcp_call.raw if mcp_call.raw is not None else mcp_call.text[:MCP_RESULT_CHARS],
                     error=mcp_call.error,
-                    attempts=[{"attempt": 1, "status_code": mcp_call.http_status, "latency_ms": mcp_call.elapsed_ms}],
+                    attempts=attempts,
                     cost_usd=cost_usd,
                 )
-                label = f"{name}: {json.dumps(arguments, ensure_ascii=False)[:200]}"
+                label = f"{name}: {json.dumps(clean_args, ensure_ascii=False)[:200]}"
                 result.searches.append(SearchTrace(turn_index, len(result.searches) + 1, call_id, label, vendor_call))
                 if not mcp_call.is_error:
                     if is_free:
                         free_lookups += 1
                     else:
-                        paid_searches += 1
+                        paid_searches += n_ops
                 conversation.append(_tool_output(call, {
                     "tool": name,
                     "result": mcp_call.text[:MCP_RESULT_CHARS] if not mcp_call.is_error else "",
